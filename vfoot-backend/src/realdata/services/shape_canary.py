@@ -109,6 +109,13 @@ KNOWN_EXTRA: frozenset[str] = frozenset({
     # (ottobre 2026) SofaScore la manda a ZERO su ogni riga, quindi e' una
     # colonna stabile. Gli autogol li leggiamo dagli incidents (is_own_goal).
     "ownGoals",
+    # goalsConceded: dal 24/11/2026 (G13) su OGNI riga, di ogni ruolo — i gol
+    # subiti dalla squadra col giocatore in campo, 0-4. Misurato il 04/12/2026
+    # sulla cache di produzione: 11 partite su 11 da quella data, 0 prima (510
+    # giocate). Il rapporto la diceva «mai vista» ogni mattina da dieci giorni.
+    # Non entra nel voto: i gol subiti li leggiamo dalla mappa dei tiri
+    # (``goal_impact.conceded_by_side``), che sa anche il minuto e l'xGOT.
+    "goalsConceded",
     # I dati fisici: arrivati dal 27/10/2026 (Udinese-Milan, G8) su circa 29
     # giocatori su 32 e non su tutte le partite — a volte compaiono ore dopo il
     # fischio. Misurato il 23/11/2026 sulla cache di produzione: 31 partite su
