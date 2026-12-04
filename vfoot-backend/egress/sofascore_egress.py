@@ -93,8 +93,19 @@ FRESH_SECONDS = 6 * 3600
 # for life: ``candidate_ips`` skips every IP the pool already knows, so one failed
 # page took an exit out forever. The TM pool sat at 2 good out of 13 known, and a
 # re-probe that morning passed 8 of the 11 demoted ones — most had been demoted for
-# a single flicker. They go to the BACK of the queue: fresh IPs first, so a pool
-# with candidates to spare (SofaScore: ~485 never tried) behaves as before.
+# a single flicker.
+#
+# Where they go in the queue was decided wrong the first time (fresh first), and
+# it cost the 04/12/2026 morning: SofaScore pool at 0 with Bologna-Roma that
+# evening. The "~485 never tried" candidates were almost all British and Swiss
+# exits, which SofaScore refuses by reputation (every one of ~95 probed that
+# morning), and a FAILED fresh probe was not written down, so each refill — the
+# timer's and the one inside every warm — started again from the same London IPs
+# and never reached the demoted Italian and Spanish ones behind them. Six of the
+# nine of those probed by hand passed. Hence the order in ``refill_order``: exits
+# that have passed before and are due for a second look, THEN the never-tried,
+# THEN the never-passed due again — and every failed probe is recorded
+# (``never_ok`` marks one that has never passed), so the queue moves.
 REPROBE_AFTER_SECONDS = 7 * 86400
 
 # --- the last resort: a real browser ------------------------------------------
@@ -437,6 +448,37 @@ def stale_demoted(servers: list[dict], now: datetime | None = None
     return [(ip, cl, pk) for _, ip, cl, pk in out]
 
 
+def refill_order(fresh: list[tuple[str, str, str]], servers: list[dict],
+                 now: datetime | None = None) -> list[tuple[str, str, str]]:
+    """The probing queue: demoted exits that have passed BEFORE (due for a second
+    look), then the never-tried, then the never-passed due again.
+
+    An exit that once passed is the best bet there is — 8 of 11 for Transfermarkt
+    on 23/11/2026, 6 of 9 for SofaScore on 04/12/2026, against 0 of ~95 never-tried
+    exits that same morning. Putting the never-tried first left the pool empty
+    behind a queue of burned London IPs (see REPROBE_AFTER_SECONDS)."""
+    by_ip = {s["endpoint_ip"]: s for s in servers}
+    stale = stale_demoted(servers, now)
+    proven = [c for c in stale if not by_ip[c[0]].get("never_ok")]
+    unproven = [c for c in stale if by_ip[c[0]].get("never_ok")]
+    return proven + list(fresh) + unproven
+
+
+def _record_failure(servers: list[dict], by_ip: dict, ip: str, cluster: str,
+                    pub: str, exit_ip: str | None) -> None:
+    """Write a failed probe down — a never-tried exit too, as ``never_ok``. Not
+    recording it is what kept every refill on the same burned candidates: an IP
+    the pool does not know is "fresh" again on the next run."""
+    rec = by_ip.get(ip)
+    if rec is None:
+        rec = {"endpoint_ip": ip, "cluster": cluster, "pubKey": pub,
+               "exit_ip": exit_ip, "last_ok": None, "never_ok": True,
+               "fail_count": 0}
+        servers.append(rec); by_ip[ip] = rec
+    rec["last_checked"] = _now()
+    rec["fail_count"] = rec.get("fail_count", 0) + 1
+
+
 def refill(tgt: Target, want: int, max_probes: int, delay: float) -> None:
     priv, addr = _client_identity()
     servers = load_pool(tgt)
@@ -446,11 +488,13 @@ def refill(tgt: Target, want: int, max_probes: int, delay: float) -> None:
     if n_good >= want:
         print("already at target; nothing to do.")
         return
-    cands = candidate_ips(known=set(by_ip), preferred_cc=tgt.preferred_cc)
-    retry = stale_demoted(servers)
-    print(f"{len(cands)} fresh candidate IP(s) to try, then {len(retry)} "
-          f"demoted one(s) due for a second look.")
-    cands = cands + retry
+    fresh = candidate_ips(known=set(by_ip), preferred_cc=tgt.preferred_cc)
+    cands = refill_order(fresh, servers)
+    due = len(cands) - len(fresh)
+    unproven = sum(1 for ip, _, _ in stale_demoted(servers) if by_ip[ip].get("never_ok"))
+    print(f"{due - unproven} demoted exit(s) that passed before, due for a second "
+          f"look; then {len(fresh)} never tried; then {unproven} never passed, "
+          f"due again.")
     probes = 0
     # Exits that refused EVERY fingerprint, and in how many countries. One is a
     # burned IP; the same verdict from exits in several countries is SofaScore
@@ -468,9 +512,9 @@ def refill(tgt: Target, want: int, max_probes: int, delay: float) -> None:
                     what=f"refill:{tgt.name}") as up:
             if not up:
                 print(f"  {ip:16s} {cluster:26s} NO_HANDSHAKE")
-                if ip in by_ip:      # a re-probe: wait another week, not one night
-                    by_ip[ip]["last_checked"] = _now()
-                    save_pool(tgt, servers)
+                # Wait another week, not one night — a never-tried exit too.
+                _record_failure(servers, by_ip, ip, cluster, pub, None)
+                save_pool(tgt, servers)
                 time.sleep(delay); continue
             exit_ip, verdict = probe_in_netns(tgt)
         print(f"  {ip:16s} {cluster:26s} {verdict:12s} exit={exit_ip}")
@@ -481,13 +525,13 @@ def refill(tgt: Target, want: int, max_probes: int, delay: float) -> None:
         if verdict.startswith(("CHALLENGE_ALL", "HTTP_403")):
             challenged_all += 1
             countries.add(cluster.split("-", 1)[0])
-        if not passed(verdict) and ip in by_ip:
-            by_ip[ip]["last_checked"] = _now()
-            by_ip[ip]["fail_count"] = by_ip[ip].get("fail_count", 0) + 1
+        if not passed(verdict):
+            _record_failure(servers, by_ip, ip, cluster, pub, exit_ip)
             save_pool(tgt, servers)
         if passed(verdict):
             passed_now += 1
             rec = by_ip.get(ip) or {"endpoint_ip": ip}
+            rec.pop("never_ok", None)
             rec.update({"cluster": cluster, "pubKey": pub, "exit_ip": exit_ip,
                         "last_ok": _now(), "last_checked": _now(), "fail_count": 0})
             if ip not in by_ip:
@@ -785,6 +829,7 @@ def _vouch(tgt: Target, servers: list[dict], srv: dict) -> None:
     if rec is None:
         rec = {k: srv.get(k) for k in ("endpoint_ip", "cluster", "pubKey", "exit_ip")}
         servers.append(rec)
+    rec.pop("never_ok", None)
     rec.update(last_ok=_now(), last_checked=_now(), fail_count=0)
     save_pool(tgt, servers)
 

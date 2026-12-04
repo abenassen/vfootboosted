@@ -571,10 +571,53 @@ class IlDeclassamentoNonEAVita(SimpleTestCase):
         self.assertTrue(pool["old"]["last_ok"])
         self.assertEqual(pool["old"]["fail_count"], 0)
 
-    def test_le_fresche_vengono_prima(self):
+    def test_chi_e_gia_passato_viene_prima_delle_fresche(self):
+        """04/12/2026: pool SofaScore a zero con le fresche davanti. Erano uscite
+        britanniche e svizzere, rifiutate tutte (~95 su ~95), mentre 6 delle 9
+        italiane e spagnole declassate da settimane passavano."""
         probed, _ = self._refill([self._rec("old", 30)], "PASS",
                                  fresh=["new1", "new2"])
-        self.assertEqual(probed, ["new1", "new2"])
+        self.assertEqual(probed, ["old", "new1"])
+
+    def test_mai_passate_in_coda_alle_fresche(self):
+        mai = dict(self._rec("mai", 30), never_ok=True)
+        probed, _ = self._refill([mai, self._rec("old", 30)], "CHALLENGE (competition)",
+                                 fresh=["new1"])
+        self.assertEqual(probed, ["old", "new1", "mai"])
+
+    def test_una_fresca_che_fallisce_resta_scritta(self):
+        """Senza, il giro dopo la riprova da capo: ogni refill ricominciava dalle
+        stesse uscite di Londra e non arrivava mai alle declassate dietro."""
+        _, pool = self._refill([], "CHALLENGE_ALL (rounds; HTTP_403)", fresh=["new1"])
+        self.assertIsNone(pool["new1"]["last_ok"])
+        self.assertTrue(pool["new1"]["never_ok"])
+        self.assertEqual(pool["new1"]["fail_count"], 1)
+        self.assertEqual(pool["new1"]["exit_ip"], "9.9.9.9")
+        self.assertEqual(E.stale_demoted(list(pool.values())), [])
+        # e il giro dopo non la riprova
+        probed, _ = self._refill(list(pool.values()), "PASS", fresh=["new1", "new2"])
+        self.assertEqual(probed, ["new2"])
+
+    def test_una_mai_passata_che_passa_non_e_piu_mai_passata(self):
+        mai = dict(self._rec("mai", 30), never_ok=True)
+        _, pool = self._refill([mai], "PASS")
+        self.assertTrue(pool["mai"]["last_ok"])
+        self.assertNotIn("never_ok", pool["mai"])
+
+    def test_nessuna_stretta_di_mano_su_una_fresca_resta_scritta(self):
+        E.save_pool(self.tgt, [])
+        catalogo = [{"connectionName": "it-rom.prod.surfshark.com",
+                     "pubKey": "k", "countryCode": "it", "load": 5}]
+        with mock.patch.object(E, "_catalog", return_value=catalogo), \
+             mock.patch.object(E, "_resolve_ips", return_value=["new2"]), \
+             mock.patch.object(E, "_client_identity", return_value=("p", "10.0.0.2/32")), \
+             mock.patch.object(E, "netns_up", return_value=False), \
+             mock.patch.object(E, "netns_down"), \
+             mock.patch.object(time, "sleep"):
+            E.refill(self.tgt, want=1, max_probes=3, delay=0)
+        pool = {s["endpoint_ip"]: s for s in E.load_pool(self.tgt)}
+        self.assertTrue(pool["new2"]["never_ok"])
+        self.assertIsNone(pool["new2"]["exit_ip"])
 
     def test_una_che_fallisce_ancora_aspetta_un_altra_settimana(self):
         _, pool = self._refill([self._rec("old", 30)], "CHALLENGE (competition)")
